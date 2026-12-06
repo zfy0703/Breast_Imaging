@@ -1,0 +1,19 @@
+name: med_desktop_clean
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - numpy=2.*
+  - pyside6
+  - vtk=9.3.*
+  - pyvista=0.48.*
+  - pyvistaqt
+  - simpleitk
+  - nibabel
+  - pydicom
+  - matplotlib
+  - pip
+  - pip:
+    # conda-forge 没有或滞后的小工具可放这里（目前留空）
+    []

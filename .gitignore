@@ -1,0 +1,55 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments / secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# IDE
+.vscode/
+.idea/
+
+# Local databases (may contain account or patient data)
+*.db
+*.sqlite
+*.sqlite3
+
+# Medical imaging and large test data
+*.nii
+*.nii.gz
+*.dcm
+*.mha
+*.mhd
+*.nrrd
+*.npy
+*.npz
+*.tif
+*.tiff
+/data/
+/datasets/
+/test_data/
+/masks/
+
+# Runtime / debug artifacts
+*.log
+/_crop_*.png
+
+# Build / packaging
+build/
+dist/
+*.egg-info/
+*.spec
+
+# OS
+.DS_Store
+Thumbs.db
