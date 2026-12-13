@@ -5,7 +5,8 @@ import math
 import numpy as np
 from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QRectF, Signal, QTimer
 from PySide6.QtGui import (
-    QImage, QPainter, QPen, QColor, QFont, QPolygonF, QWheelEvent, QMouseEvent,
+    QImage, QPainter, QPen, QColor, QFont, QFontMetrics, QPolygonF, QWheelEvent,
+    QMouseEvent,
 )
 from PySide6.QtWidgets import QWidget, QToolTip
 
@@ -179,6 +180,15 @@ class SliceView(QWidget):
         self.view_active = False            # 是否当前激活视图（由 MPRWidget 同步）
         self._drag = None                   # (button, last_pos)
         self._cursor_view_pos = None        # 鼠标位置（画刷圆形指示圈）
+        self._probe_info = None             # 像素探针：跟随鼠标的悬浮取值
+        self._erase_measure_hover = None    # 清除测量子模式：当前悬停高亮的测量/探针记录
+        # 乳腺 ROI：拖拽中的临时框 / 选中项 / 预览脏矩形
+        self._roi_drag = None               # {"a0","b0","a1","b1"} 拖拽中的像素坐标
+        self._roi_selected = None           # 当前选中的 ROI 记录（点击变红，Delete 删除）
+        self._roi_preview_rect = None       # 上一帧预览脏矩形（局部重绘去残影）
+        # 全局唯一悬停项 ID（取 id(记录 dict)）。任意时刻只有这一个 ID 允许高亮，
+        # None 表示当前无悬停。mouseMoveEvent 每次先清空再重算，杜绝多项同时高亮。
+        self.current_hovered_measurement_id = None
         self._img_rect = None               # 最近绘制的图像矩形
         self._src_rect = None               # 绘制源矩形 (b0, a0, bw, bh)，裁黑边后
 
@@ -229,6 +239,10 @@ class SliceView(QWidget):
         # 切换病例清空测量；切层取消进行中的测量（测量与所在层绑定）
         ctrl.volume_changed.connect(self._clear_measurements)
         ctrl.slice_changed.connect(self._cancel_measurement)
+        # 滚动切片/切换到其他视图的新切片时，旧位置的实时探针已失效，必须立刻清除
+        ctrl.slice_changed.connect(self._clear_probe)
+        # ROI 增删/撤销后重绘叠加层
+        ctrl.rois_changed.connect(self.update)
 
     # ---------- 切片 ----------
     def _slice2d(self):
@@ -471,7 +485,159 @@ class SliceView(QWidget):
 
         # 测量叠加层：独立图层，paintEvent 最末绘制（不碰底层 Numpy 数据）
         self._draw_measurements(p)
+
+        # 乳腺 ROI：矩形/圆形框（固定蓝色、选中红色、拖拽半透明蓝虚线）
+        self._draw_rois(p)
+
+        # 像素探针：青色文字直接叠在图像上，无底框（对齐 Slicer 的取色提示）
+        self._draw_probe_overlay(p)
         p.end()
+
+    # ---------- 像素探针叠加层 ----------
+
+    def _probe_font(self) -> QFont:
+        """探针文本字体：11px 无衬线，与参考图的取色提示一致。"""
+        f = QFont("Microsoft YaHei")
+        f.setPixelSize(11)
+        return f
+
+    def _probe_bounds(self, info=None) -> QRect:
+        """探针标记与文本可能出现的区域（用于局部重绘，避免整屏刷新）。"""
+        info = info or self._probe_info
+        if not info:
+            return QRect()
+        fm = QFontMetrics(self._probe_font())
+        lines = info["lines"]
+        tw = max(fm.horizontalAdvance(l) for l in lines)
+        th = fm.height() * len(lines)
+        a = info["pos"]
+        # 文本可能画在光标右下或左上，取并集再留余量
+        return QRect(int(a.x()) - tw - 40, int(a.y()) - th - 40,
+                     tw * 2 + 80, th * 2 + 80)
+
+    def _clear_probe(self):
+        """清除跟随鼠标的悬浮取值（钉住的标记走撤销栈，不在这里清）。"""
+        if self._probe_info is None:
+            return
+        dirty = self._probe_bounds()
+        self._probe_info = None
+        if not dirty.isNull():
+            self.update(dirty)
+
+    def _clear_probe_hover(self):
+        """同 _clear_probe：只清悬浮值，保留已钉住的探针标记。"""
+        self._clear_probe()
+
+    def _probe_spacing(self):
+        """体数据物理间距 (sx, sy, sz)；缺失时退化为 1mm。"""
+        v = self.ctrl.volume
+        sp = getattr(v, "spacing", None) if v is not None else None
+        try:
+            sx, sy, sz = (float(sp[0]), float(sp[1]), float(sp[2]))
+            if sx > 0 and sy > 0 and sz > 0:
+                return sx, sy, sz
+        except (TypeError, ValueError, IndexError):
+            pass
+        return 1.0, 1.0, 1.0
+
+    def _probe_lines(self, mm, value):
+        """两行探针文字：物理坐标（L/A/F, mm）+ 密度值。"""
+        l_val, a_val, f_val = mm
+        val_str = "—" if value is None else f"{float(value):.1f}"
+        return [f"L:{l_val:.1f}  A:{a_val:.1f}  F:{f_val:.1f}",
+                f"Value:{val_str} HU"]
+
+    def _probe_data_at(self, pos):
+        """把鼠标位置换算成探针数据；黑边/越界返回 None。
+
+        返回的 dict 同时可直接作为一条可撤销的测量记录（type=probe）。
+        """
+        px = self.view_to_pixel(pos)
+        if px is None:
+            return None
+        a, b = px
+        va, vb = self._to_vol(px)
+        gray = self.ctrl.gray_value_at(self.view_id, va, vb)
+        # 三轴索引：根据视图类型把平面坐标映射回体数据的 (z, y, x)
+        idx = self.ctrl._idx
+        view = self.view_id
+        if view == ViewerController.AXIAL:
+            z_coord = idx[0]
+            y_coord, x_coord = va, vb
+        elif view == ViewerController.SAGITTAL:
+            x_coord = idx[1]
+            z_coord, y_coord = va, vb
+        else:  # CORONAL
+            y_coord = idx[2]
+            z_coord, x_coord = va, vb
+        sx, sy, sz = self._probe_spacing()
+        mm = (x_coord * sx, y_coord * sy, z_coord * sz)
+        return {
+            "type": "probe",
+            "slice": self.ctrl.index(self.view_id),
+            "pts": [(a, b)],
+            "value": 0.0 if gray is None else float(gray),
+            "coords": (int(x_coord), int(y_coord), int(z_coord)),
+            "mm": tuple(float(v) for v in mm),
+            "lines": self._probe_lines(mm, gray),
+            "pos": QPointF(pos),
+        }
+
+    def _draw_probe_marker(self, p: QPainter, center: QPointF, color: QColor):
+        """取值标记：固定颜色的细十字（与参考图一致，无箭头）。
+
+        先描 1px 深色底再画彩线，亮器官/暗背景上都是同一颜色，不会“变色”。
+        """
+        cx, cy = center.x(), center.y()
+        arm = 9.0
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        for width, col in ((2.6, QColor(0, 0, 0, 150)), (1.2, color)):
+            pen = QPen(col, width)
+            pen.setCapStyle(Qt.FlatCap)
+            p.setPen(pen)
+            p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
+            p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+        p.restore()
+
+    def _draw_probe_item(self, p: QPainter, info, color: QColor):
+        """绘制一组探针标记 + 两行数值文字（无底框，深色描边提升可读性）。"""
+        a = info["pos"]
+        lines = info["lines"]
+        self._draw_probe_marker(p, a, color)
+
+        fm = p.fontMetrics()
+        line_h = fm.height()
+        text_w = max(fm.horizontalAdvance(l) for l in lines)
+        text_h = line_h * len(lines)
+        w, h = float(self.width()), float(self.height())
+        # 默认在标记右侧，越界自动翻到左侧/上方，保证文字完整可见
+        x = a.x() + 14
+        y = a.y() - text_h / 2.0 + fm.ascent()
+        if x + text_w > w - 4:
+            x = a.x() - 14 - text_w
+        y = min(max(y, fm.ascent() + 4.0),
+                h - 4.0 - text_h + fm.ascent())
+        x = max(4.0, x)
+
+        # 深色描边提升亮区可读性
+        p.setPen(QColor(0, 0, 0, 170))
+        for i, line in enumerate(lines):
+            p.drawText(QPointF(x + 1, y + i * line_h + 1), line)
+        p.setPen(color)
+        for i, line in enumerate(lines):
+            p.drawText(QPointF(x, y + i * line_h), line)
+
+    def _draw_probe_overlay(self, p: QPainter):
+        """跟随鼠标的悬浮取值（钉住的标记由 _draw_measurements 统一绘制）。"""
+        if self._probe_info is None:
+            return
+        p.save()
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setFont(self._probe_font())
+        self._draw_probe_item(p, self._probe_info, self._PROBE_COLOR)
+        p.restore()
 
     # ---------- DICOM / NIfTI Overlay ----------
 
@@ -910,10 +1076,32 @@ class SliceView(QWidget):
         # 切出测量模式只取消“进行中”的橡皮筋，已完成的测量线保留
         self._cancel_measurement()
         self._recolor_mask_overlay()     # 工具配色随模式刷新
+        self._clear_probe()              # 切模式立刻清掉探针文字
+        # probe tooltip：切换到非 probe 子模式时隐藏
         if self.ctrl.mode == InteractionMode.MEASURE:
             self.setCursor(Qt.CrossCursor)
+            if self.ctrl.measure_sub_mode != "probe":
+                QToolTip.hideText()
+        elif self.ctrl.mode == InteractionMode.ROI:
+            # ROI 绘制：十字准星，左键拖拽画框
+            self.setCursor(Qt.CrossCursor)
+            QToolTip.hideText()
+        elif (self.ctrl.mode == InteractionMode.ERASE
+                and self.ctrl.erase_sub_mode == "measure"):
+            # 清除测量：隐藏系统光标，由 paintEvent 画一个红色空心大圆圈
+            # （半径为清除画笔圆圈的 1.75 倍），提示这是大范围删除工具，
+            # 且该模式下左键只删测量线、绝不写 Edit_Mask。
+            self.setCursor(Qt.BlankCursor)
+            QToolTip.hideText()
         else:
             self.unsetCursor()
+            QToolTip.hideText()
+        self._erase_measure_hover = None   # 切模式 / 子模式清掉悬停高亮
+        self.current_hovered_measurement_id = None
+        # 切换模式清掉未完成的 ROI 拖拽与选中（已固定的 ROI 保留，用 Delete 显式删除）
+        self._roi_drag = None
+        self._roi_selected = None
+        self._roi_preview_rect = None
         self.update()
 
     def _brush_ring_radius(self) -> float:
@@ -941,7 +1129,12 @@ class SliceView(QWidget):
         return r_mm * rect.width() / (bw * s_col)
 
     def _ring_dirty_rect(self, pos) -> QRect:
-        r = self._brush_ring_radius() + 4
+        r = self._brush_ring_radius()
+        # 清除测量的指示圈放大 1.75 倍，脏矩形也要相应放大，避免移动残影
+        if (self.ctrl.mode == InteractionMode.ERASE
+                and self.ctrl.erase_sub_mode == "measure"):
+            r *= 1.75
+        r += 6
         return QRectF(pos.x() - r, pos.y() - r, 2 * r, 2 * r).toAlignedRect()
 
     def _draw_scale_bar(self, p: QPainter, rect):
@@ -1009,6 +1202,7 @@ class SliceView(QWidget):
         """只有圆形笔刷和橡皮才需要指示圈；自动勾勒/手绘轮廓不需要。"""
         mode = self.ctrl.mode
         if mode == InteractionMode.ERASE:
+            # 清除画笔 / 清除测量 都显示指示圈（清除测量是放大的红色空心圆）
             return True
         return mode == InteractionMode.PAINT and self.ctrl.brush_shape == "circle"
 
@@ -1022,17 +1216,26 @@ class SliceView(QWidget):
         r = self._brush_ring_radius()
         if r < 1.0:
             return
-        erase = self.ctrl.mode == InteractionMode.ERASE
-        color = QColor(255, 120, 96) if erase else QColor(255, 214, 90)
+        mode = self.ctrl.mode
+        erase = mode == InteractionMode.ERASE
+        # 清除测量：大范围删除工具，圆圈放大 1.75 倍 + 红色描边，视觉压迫感更强
+        erase_measure = erase and self.ctrl.erase_sub_mode == "measure"
+        if erase_measure:
+            r *= 1.75
+            color = QColor(255, 70, 70)
+        elif erase:
+            color = QColor(255, 120, 96)
+        else:
+            color = QColor(255, 214, 90)
         p.save()
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setBrush(Qt.NoBrush)
         pen = QPen(QColor(0, 0, 0, 160))      # 深色描边，亮背景上也看得清
-        pen.setWidth(3)
+        pen.setWidth(4 if erase_measure else 3)
         p.setPen(pen)
         p.drawEllipse(pos, r, r)
         pen = QPen(color)
-        pen.setWidth(1)
+        pen.setWidth(2 if erase_measure else 1)
         p.setPen(pen)
         p.drawEllipse(pos, r, r)
         p.restore()
@@ -1192,6 +1395,8 @@ class SliceView(QWidget):
     # ---------- 测量叠加层 ----------
     # 亮青线 + 白字黑描边，与红色 mask / 彩色准星明显区分
     _MEASURE_COLOR = QColor(80, 220, 255)
+    _PROBE_COLOR = QColor(48, 226, 226)   # 探针固定青色：不随底图/器官变化
+    _HOVER_COLOR = QColor(255, 70, 70)    # 清除测量：悬停高亮 = 红色（提示即将删除）
     _MEASURE_PREVIEW = QColor(80, 220, 255, 150)
 
     def _plane_spacing(self):
@@ -1236,11 +1441,21 @@ class SliceView(QWidget):
         if repaint:
             self.update()
 
+    def _is_hovered(self, item) -> bool:
+        """数据层唯一悬停判定：只有 ID 等于 current_hovered_measurement_id 的项才高亮。
+
+        线段、端点、角度弧、数值文字框、探针标记都通过这一个判定取色，
+        保证 is_hovered=True 时整个测量对象（含文字）强制同色，绝不分开判断。
+        """
+        return (self.current_hovered_measurement_id is not None
+                and id(item) == self.current_hovered_measurement_id)
+
     def _draw_measurements(self, p: QPainter):
         if self._img_rect is None:
             return
         cur = self.ctrl.index(self.view_id)
-        for m in self.ctrl.measurements(self.view_id):
+        items = self.ctrl.measurements(self.view_id)
+        for m in items:
             if m.get("slice") == cur:
                 self._draw_measurement_item(p, m, preview=False)
         if (self._measure_pending is not None
@@ -1248,29 +1463,44 @@ class SliceView(QWidget):
             self._draw_measurement_item(p, self._measure_pending, preview=True)
 
     def _draw_measurement_item(self, p: QPainter, item, preview: bool):
+        # 像素探针标记：与测量记录同栈（可撤销），单独绘制十字 + 数值
+        if item.get("type") == "probe":
+            if not preview:
+                self._draw_probe_record(p, item)
+            return
         pts_px = item["pts"]
         if not pts_px:
             return
         pts = [self.pixel_to_view(a, b) for a, b in pts_px]
         cursor = item.get("cursor")
-        color = self._MEASURE_PREVIEW if preview else self._MEASURE_COLOR
+        # 统一在数据层取一次悬停态：整项（线段+端点+角弧+文字）共用同一颜色
+        hover = self._is_hovered(item)
+        if hover:
+            color = self._HOVER_COLOR
+        else:
+            color = self._MEASURE_PREVIEW if preview else self._MEASURE_COLOR
 
         p.save()
         p.setRenderHint(QPainter.Antialiasing, True)
         pen = QPen(color)
-        pen.setWidth(1 if preview else 2)
+        if preview:
+            pen.setWidth(1)
+        else:
+            pen.setWidth(3 if hover else 2)
         if preview:
             pen.setStyle(Qt.DashLine)
         pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
 
+        dot_r = 4.5 if hover else 3.0
+
         if item["type"] == "line":
             if len(pts) >= 2:
                 p.drawLine(pts[0], pts[1])
                 if not preview:
-                    self._draw_endpoints(p, pts[:2], color)
-                    self._draw_line_label(p, pts, item["value"])
+                    self._draw_endpoints(p, pts[:2], color, dot_r)
+                    self._draw_line_label(p, pts, item["value"], color)
             if cursor is not None and pts:
                 p.drawLine(pts[-1], cursor)
         else:  # angle
@@ -1279,25 +1509,242 @@ class SliceView(QWidget):
             if len(pts) >= 3:
                 p.drawLine(pts[2], pts[1])
                 if not preview:
-                    self._draw_endpoints(p, pts, color)
+                    self._draw_endpoints(p, pts, color, dot_r)
                     self._draw_angle_arc(p, pts)
                     if item["value"] > 0:
                         self._draw_measure_label(
                             p, f"{item['value']:.0f}\u00b0",
-                            self._angle_label_pos(pts))
+                            self._angle_label_pos(pts), color)
             if cursor is not None and pts:
                 p.drawLine(pts[-1], cursor)
         p.restore()
 
+    def _draw_probe_record(self, p: QPainter, item):
+        """绘制一条已钉住的探针记录（来自统一测量/撤销栈）。"""
+        pts = item.get("pts") or []
+        if not pts:
+            return
+        a, b = pts[0]
+        center = self.pixel_to_view(a, b)
+        mm = item.get("mm")
+        if mm is None:
+            coords = item.get("coords") or (0, 0, 0)
+            sx, sy, sz = self._probe_spacing()
+            mm = (coords[0] * sx, coords[1] * sy, coords[2] * sz)
+        info = {"pos": center,
+                "lines": self._probe_lines(mm, item.get("value"))}
+        p.save()
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setFont(self._probe_font())
+        # 探针整体（十字标记 + 两行文字）随唯一悬停 ID 强制同色
+        if self._is_hovered(item):
+            color = self._HOVER_COLOR
+        else:
+            color = self._PROBE_COLOR
+        self._draw_probe_item(p, info, color)
+        p.restore()
+
+    # ---------- 乳腺 ROI（TIC）叠加层 ----------
+
+    _ROI_COLOR = QColor(70, 170, 255)        # 固定 ROI：亮蓝
+    _ROI_SELECTED_COLOR = QColor(255, 70, 70)  # 选中 ROI：红
+    _ROI_PREVIEW_COLOR = QColor(70, 170, 255, 170)  # 拖拽预览：半透明蓝
+
+    def _roi_view_rect(self, roi) -> QRectF:
+        """ROI 在控件坐标下的外接矩形。
+
+        - 矩形：两对角点 a0/b0 → a1/b1；
+        - 圆形/椭圆：优先用拖拽中的外接框 a0..b1（保证预览 100% 跟手），
+          固定后则用中心 (a,b) 与半径 (ry 行方向, rx 列方向) 还原外接框。
+        """
+        if roi.get("shape") == "circle":
+            if roi.get("a0") is not None and roi.get("b0") is not None:
+                tl = self.pixel_to_view(int(roi["a0"]), int(roi["b0"]))
+                br = self.pixel_to_view(int(roi["a1"]), int(roi["b1"]))
+            else:
+                a = float(roi.get("a", 0.0))
+                b = float(roi.get("b", 0.0))
+                ry = float(roi.get("ry", roi.get("r", 0.0)))
+                rx = float(roi.get("rx", roi.get("r", 0.0)))
+                tl = self.pixel_to_view(int(a - ry), int(b - rx))
+                br = self.pixel_to_view(int(a + ry), int(b + rx))
+        else:
+            tl = self.pixel_to_view(int(roi.get("a0", 0)), int(roi.get("b0", 0)))
+            br = self.pixel_to_view(int(roi.get("a1", 0)), int(roi.get("b1", 0)))
+        return QRectF(tl, br).normalized()
+
+    def _draw_roi_shape(self, p: QPainter, roi, color: QColor, width: float):
+        """按形状画一个虚线 ROI 框（矩形 / 椭圆）。"""
+        r = self._roi_view_rect(roi)
+        if r.isNull() or r.width() <= 0 or r.height() <= 0:
+            return
+        pen = QPen(color)
+        pen.setWidthF(width)
+        pen.setStyle(Qt.DashLine)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        if roi.get("shape") == "circle":
+            p.drawEllipse(r)
+        else:
+            p.drawRect(r)
+
+    def _draw_rois(self, p: QPainter):
+        """绘制当前切片上的 ROI：固定为蓝框，选中为红框；拖拽时叠加半透明预览。"""
+        if self._img_rect is None:
+            return
+        cur = self.ctrl.index(self.view_id)
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        for roi in self.ctrl.rois():
+            if roi.get("view") != self.view_id or roi.get("slice") != cur:
+                continue
+            selected = roi is self._roi_selected
+            color = (self._ROI_SELECTED_COLOR if selected
+                     else self._ROI_COLOR)
+            self._draw_roi_shape(p, roi, color, 2.5 if selected else 1.8)
+        if self._roi_drag is not None:
+            preview = dict(self._roi_drag)
+            preview["shape"] = self.ctrl.roi_shape
+            self._draw_roi_shape(p, preview, self._ROI_PREVIEW_COLOR, 1.6)
+        p.restore()
+
+    def _roi_preview_dirty(self) -> QRect:
+        """拖拽预览的脏矩形（旧/新预览各算一次，局部重绘避免整屏闪烁）。"""
+        if self._roi_drag is None:
+            return QRect()
+        preview = dict(self._roi_drag)
+        preview["shape"] = self.ctrl.roi_shape
+        r = self._roi_view_rect(preview)
+        if r.isNull():
+            return QRect()
+        return r.toAlignedRect().adjusted(-6, -6, 6, 6)
+
+    def _hit_test_roi(self, pos):
+        """点击选 ROI：命中外接框及其 6px 边距内即算点中（后画的优先）。"""
+        cur = self.ctrl.index(self.view_id)
+        for roi in reversed(self.ctrl.rois()):
+            if roi.get("view") != self.view_id or roi.get("slice") != cur:
+                continue
+            if self._roi_view_rect(roi).adjusted(-6, -6, 6, 6).contains(pos):
+                return roi
+        return None
+
+    # ---------- 命中测试 ----------
+
     @staticmethod
-    def _draw_endpoints(p: QPainter, pts, color):
+    def _dist_point_seg(px, py, seg):
+        """点到线段的距离。"""
+        (x1, y1), (x2, y2) = seg
+        dx, dy = x2 - x1, y2 - y1
+        if dx == 0 and dy == 0:
+            return math.hypot(px - x1, py - y1)
+        t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)
+        t = max(0.0, min(1.0, t))
+        return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+    def _measure_font(self) -> QFont:
+        """测量数值标签字体（与 _draw_measure_label 保持一致，命中测试复用）。"""
+        f = QFont("Microsoft YaHei")
+        f.setPixelSize(11)
+        f.setBold(True)
+        return f
+
+    def _measure_label_rect(self, item) -> QRectF:
+        """数值文字标注在视图坐标下的包围盒（参与命中测试）。
+
+        与绘制逻辑 _draw_line_label / _draw_measure_label / _draw_probe_item
+        保持同一套几何，保证“点在文字附近也能命中”。无标签返回空矩形。
+        """
+        pts = [self.pixel_to_view(a, b) for a, b in item.get("pts", [])]
+        if not pts:
+            return QRectF()
+        if item.get("type") == "probe":
+            a = pts[0]
+            mm = item.get("mm")
+            if mm is None:
+                coords = item.get("coords") or (0, 0, 0)
+                sx, sy, sz = self._probe_spacing()
+                mm = (coords[0] * sx, coords[1] * sy, coords[2] * sz)
+            lines = self._probe_lines(mm, item.get("value"))
+            fm = QFontMetrics(self._probe_font())
+            line_h = fm.height()
+            text_w = max((fm.horizontalAdvance(l) for l in lines), default=0)
+            text_h = line_h * len(lines)
+            w = float(self.width())
+            x = a.x() + 14
+            if x + text_w > w - 4:
+                x = a.x() - 14 - text_w
+            y = a.y() - text_h / 2.0
+            return QRectF(x, y, text_w, text_h)
+        # line / angle 的数值标签
+        fm = QFontMetrics(self._measure_font())
+        if item.get("type") == "line" and len(pts) >= 2:
+            mid = QPointF((pts[0].x() + pts[1].x()) / 2.0,
+                          (pts[0].y() + pts[1].y()) / 2.0)
+            dx, dy = pts[1].x() - pts[0].x(), pts[1].y() - pts[0].y()
+            L = math.hypot(dx, dy) or 1.0
+            label = QPointF(mid.x() + (-dy / L) * 12, mid.y() + (dx / L) * 12)
+            text = f"{item.get('value', 0):.1f} mm"
+        elif item.get("type") == "angle" and len(pts) >= 3:
+            label = self._angle_label_pos(pts)
+            text = f"{item.get('value', 0):.0f}\u00b0"
+        else:
+            return QRectF()
+        self._clamp_label(label)
+        w = fm.horizontalAdvance(text)
+        h = fm.height()
+        return QRectF(label.x() - w / 2 - 6, label.y() - h / 2 - 2,
+                      w + 12, h + 4)
+
+    def _hit_test_measure(self, pos, tol: float = 10.0):
+        """找鼠标附近（<=tol 吸附容差）的测量/探针记录；多根时取最近的一根。
+
+        命中 = 点到任意线段（含端点）的垂直距离 <= tol，**或** 落在数值文字
+        标注框向外扩 tol 的范围内。线段本身只有 1px 宽，加上 tol 的“吸附范围”
+        后实际可点面积大幅增加，医生随便点在线附近就能选中/删除。
+        """
+        cur = self.ctrl.index(self.view_id)
+        best, best_d = None, float(tol)
+        for m in self.ctrl.measurements(self.view_id):
+            if m.get("slice") != cur:
+                continue
+            pts = [self.pixel_to_view(a, b) for a, b in m.get("pts", [])]
+            if not pts:
+                continue
+            if m.get("type") == "probe" or len(pts) == 1:
+                d = math.hypot(pts[0].x() - pos.x(), pts[0].y() - pos.y())
+            else:
+                d = min(self._dist_point_seg(
+                    pos.x(), pos.y(),
+                    ((pts[i].x(), pts[i].y()), (pts[i + 1].x(), pts[i + 1].y())))
+                    for i in range(len(pts) - 1))
+            # 文字标注框也参与命中：点在标注框 tol 像素内同样算点中
+            lrect = self._measure_label_rect(m)
+            if not lrect.isNull():
+                expanded = lrect.adjusted(-tol, -tol, tol, tol)
+                if expanded.contains(pos):
+                    d_label = 0.0
+                else:
+                    cx = max(expanded.left(), min(pos.x(), expanded.right()))
+                    cy = max(expanded.top(), min(pos.y(), expanded.bottom()))
+                    d_label = math.hypot(pos.x() - cx, pos.y() - cy)
+                d = min(d, d_label)
+            if d < best_d:
+                best, best_d = m, d
+        return best
+
+    @staticmethod
+    def _draw_endpoints(p: QPainter, pts, color, r=3.0):
         p.setPen(Qt.NoPen)
         p.setBrush(color)
         for pt in pts:
-            p.drawEllipse(pt, 3.0, 3.0)
+            p.drawEllipse(pt, r, r)
         p.setBrush(Qt.NoBrush)
 
-    def _draw_line_label(self, p: QPainter, pts, value: float):
+    def _draw_line_label(self, p: QPainter, pts, value: float,
+                         color: QColor = None):
         mid = QPointF((pts[0].x() + pts[1].x()) / 2.0,
                       (pts[0].y() + pts[1].y()) / 2.0)
         dx, dy = pts[1].x() - pts[0].x(), pts[1].y() - pts[0].y()
@@ -1305,7 +1752,7 @@ class SliceView(QWidget):
         nx, ny = -dy / L, dx / L           # 线段法线方向
         label = QPointF(mid.x() + nx * 12, mid.y() + ny * 12)
         self._clamp_label(label)
-        self._draw_measure_label(p, f"{value:.1f} mm", label)
+        self._draw_measure_label(p, f"{value:.1f} mm", label, color)
 
     def _draw_angle_arc(self, p: QPainter, pts):
         """在顶点处画一小段圆弧，直观标识夹角开口。"""
@@ -1344,7 +1791,8 @@ class SliceView(QWidget):
         pos.setX(max(m, min(max(m, self.width() - m), pos.x())))
         pos.setY(max(m, min(max(m, self.height() - m), pos.y())))
 
-    def _draw_measure_label(self, p: QPainter, text: str, center: QPointF):
+    def _draw_measure_label(self, p: QPainter, text: str, center: QPointF,
+                            color: QColor = None):
         font = QFont("Microsoft YaHei")
         font.setPixelSize(11)
         font.setBold(True)
@@ -1354,16 +1802,23 @@ class SliceView(QWidget):
         h = fm.height()
         rect = QRectF(center.x() - w / 2 - 6, center.y() - h / 2 - 2,
                       w + 12, h + 4)
-        # 深色圆角底衬 + 黑描边白字，保证亮/暗背景上都可读
+        # 深色圆角底衬 + 描边，保证亮/暗背景上都可读
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(0, 0, 0, 170))
         p.drawRoundedRect(rect, 3, 3)
         p.setBrush(Qt.NoBrush)
+        # 悬停 / 选中态：底衬加一圈彩色描边，让标签和线段一起整体高亮
+        if color is not None:
+            pen = QPen(color)
+            pen.setWidth(2)
+            p.setPen(pen)
+            p.drawRoundedRect(rect, 3, 3)
         flags = Qt.AlignCenter
+        text_color = color if color is not None else QColor(255, 255, 255)
         p.setPen(QColor(0, 0, 0))
         for d in ((1, 0), (-1, 0), (0, 1), (0, -1)):
             p.drawText(rect.translated(*d), flags, text)
-        p.setPen(QColor(255, 255, 255))
+        p.setPen(text_color)
         p.drawText(rect, flags, text)
 
     def _measure_press(self, btn, px):
@@ -1373,6 +1828,7 @@ class SliceView(QWidget):
             return
         if btn != Qt.LeftButton:
             return
+        # 命中测试与选中已由 mousePressEvent 统一处理（含 Ctrl/Shift 多选）；此处只负责落点
         sl = self.ctrl.index(self.view_id)
         if self.ctrl.measure_sub_mode == "line":
             # 直线：按下记起点 -> 移动橡皮筋 -> 松开固定
@@ -1505,6 +1961,26 @@ class SliceView(QWidget):
                    Qt.AlignRight | Qt.AlignVCenter, right)
 
     # ---------- 交互 ----------
+    def _update_erase_measure_hover(self, pos):
+        """清除测量子模式：维护全局唯一悬停 ID。
+
+        每次鼠标移动都先把上一处悬停清空（ID 置 None），再重新计算当前命中项；
+        命中变化时整视图重绘（不用局部脏矩形），从根本上消除“半红”和旧高亮残留。
+        任意时刻最多只有 current_hovered_measurement_id 指向的一项会被画成红色。
+        """
+        prev = self._erase_measure_hover
+        # 1) 先清空上一次状态
+        self._erase_measure_hover = None
+        self.current_hovered_measurement_id = None
+        # 2) 重新计算当前鼠标是否悬停在某个测量项上（15px 容差）
+        hit = self._hit_test_measure(pos, tol=15.0)
+        if hit is not None:
+            self._erase_measure_hover = hit
+            self.current_hovered_measurement_id = id(hit)
+        # 3) 状态变化才重绘；整视图刷新确保旧项恢复原色、新项整体变红
+        if hit is not prev:
+            self.update()
+
     def mousePressEvent(self, e: QMouseEvent):
         if self.ctrl.volume is None:
             return
@@ -1512,10 +1988,60 @@ class SliceView(QWidget):
         mode = self.ctrl.mode
         px = self.view_to_pixel(e.position())
 
-        # 测量模式：独占左键落点 / 右键取消，不进入平移/调窗/勾画分支
+        # 测量模式：探针左键钉住取值；line/angle 左键落点起笔。
+        # 删除测量统一走橡皮复合按钮的“清除测量”子模式，测量模式本身不选中、不删除。
         if mode == InteractionMode.MEASURE:
+            pos = e.position()
+            if self.ctrl.measure_sub_mode == "probe":
+                # 探针：鼠标移动时实时悬浮取值（旧位置立即清除）；
+                # 左键点击才钉住一条固定数值记录，可钉多个点对比。
+                if e.button() == Qt.LeftButton:
+                    data = self._probe_data_at(pos)
+                    if data is not None:
+                        # 只保留可序列化的字段；pos/lines 在绘制时重算
+                        item = {k: v for k, v in data.items()
+                                if k in ("type", "slice", "pts", "value",
+                                         "coords", "mm")}
+                        self.ctrl.add_measurement(self.view_id, item)
+                        self.update()
+                return
             if px is not None:
                 self._measure_press(e.button(), px)
+            return
+
+        # ROI 模式：左键拖拽画矩形/圆形；点中已有 ROI 则选中（变红）；右键取消
+        if mode == InteractionMode.ROI:
+            if e.button() == Qt.RightButton:
+                self._roi_drag = None
+                self._roi_preview_rect = None
+                self._roi_selected = None
+                self.update()
+                return
+            if e.button() == Qt.LeftButton:
+                hit = self._hit_test_roi(e.position())
+                if hit is not None:
+                    self._roi_selected = hit
+                    self.update()
+                    return
+                px = self.view_to_pixel(e.position())
+                if px is not None:
+                    self._roi_selected = None
+                    self._roi_drag = {"a0": px[0], "b0": px[1],
+                                      "a1": px[0], "b1": px[1]}
+                    self.update()
+                return
+
+        # 清除测量子模式：左键点中测量线即删（入统一撤销栈，Ctrl+Z 可恢复）；
+        # 点空白不执行任何操作。该分支 return，绝不落入下方擦除 Edit_Mask 的逻辑。
+        if (mode == InteractionMode.ERASE
+                and self.ctrl.erase_sub_mode == "measure"):
+            if e.button() == Qt.LeftButton:
+                hit = self._hit_test_measure(e.position(), tol=15.0)
+                if hit is not None:
+                    self.ctrl.remove_measurement(self.view_id, hit)
+                    self._erase_measure_hover = None
+                    self.current_hovered_measurement_id = None
+                    # remove_measurement 已广播 measurements_changed 触发重绘
             return
 
         if mode in (InteractionMode.PAINT, InteractionMode.ERASE) and px:
@@ -1632,11 +2158,52 @@ class SliceView(QWidget):
             return
         pos = e.position()
 
-        # 测量模式：只刷新橡皮筋预览，不触发笔刷圈/平移/调窗
+        # 测量模式：probe 悬浮显示 HU/XYZ；line/angle 只刷新橡皮筋预览
         if self.ctrl.mode == InteractionMode.MEASURE:
+            if self.ctrl.measure_sub_mode == "probe":
+                data = self._probe_data_at(pos)
+                if data is None:
+                    # 黑边/视图外：只清悬浮标记，钉住的标记保留
+                    self._clear_probe_hover()
+                    return
+                old = self._probe_bounds()
+                self._probe_info = data
+                dirty = self._probe_bounds()
+                if not old.isNull():
+                    dirty = dirty.united(old)
+                self.update(dirty)
+                return
+            # line / angle：先清掉探针残影，再刷新橡皮筋预览
+            self._clear_probe()
             if self._measure_pending is not None:
                 self._measure_pending["cursor"] = QPointF(pos)
                 self.update()
+            return
+
+        # ROI 模式：拖拽中实时更新预览框（只重绘新旧两个矩形，避免整屏闪烁）
+        if self.ctrl.mode == InteractionMode.ROI:
+            if self._roi_drag is not None:
+                px = self.view_to_pixel(pos)
+                if px is not None:
+                    old = self._roi_preview_dirty()
+                    self._roi_drag["a1"], self._roi_drag["b1"] = px[0], px[1]
+                    new = self._roi_preview_dirty()
+                    dirty = new if old.isNull() else old.united(new)
+                    if not dirty.isNull():
+                        self.update(dirty)
+            return
+
+        # 清除测量子模式：跟随鼠标画红色大圆圈 + 悬停高亮（距线 15px 内 → 红色加粗），
+        # 不拖拽、不擦除；该分支 return，绝不落入下方写 Edit_Mask 的逻辑。
+        if (self.ctrl.mode == InteractionMode.ERASE
+                and self.ctrl.erase_sub_mode == "measure"):
+            old = self._cursor_view_pos
+            self._cursor_view_pos = pos
+            self._update_erase_measure_hover(pos)
+            dirty = self._ring_dirty_rect(pos)
+            if old is not None:
+                dirty = dirty.united(self._ring_dirty_rect(old))
+            self.update(dirty)
             return
 
         # 圆形笔刷/橡皮：实时更新指示圈（只重绘新旧两个小矩形）；
@@ -1698,8 +2265,46 @@ class SliceView(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e: QMouseEvent):
-        # 测量：松开左键固定直线（角度在 press 时已逐点完成）
+        # ROI：松开左键完成绘制，立即提取全部序列均值并入撤销栈
+        if self.ctrl.mode == InteractionMode.ROI:
+            if self._roi_drag is not None and e.button() == Qt.LeftButton:
+                px = self.view_to_pixel(e.position())
+                if px is not None:
+                    self._roi_drag["a1"], self._roi_drag["b1"] = px[0], px[1]
+                d = self._roi_drag
+                self._roi_drag = None
+                self._roi_preview_rect = None
+                a0, a1 = sorted((d["a0"], d["a1"]))
+                b0, b1 = sorted((d["b0"], d["b1"]))
+                # 太小的框视为误点，不生成 ROI
+                if (a1 - a0) >= 2 and (b1 - b0) >= 2:
+                    roi = {
+                        "view": self.view_id,
+                        "slice": self.ctrl.index(self.view_id),
+                        "volume": self.ctrl.current_volume_index,
+                        "shape": self.ctrl.roi_shape,
+                    }
+                    if roi["shape"] == "circle":
+                        # 外接矩形逻辑：中心 = 两对角点中点，半径 = 各自方向半边长
+                        # （椭圆；与矩形拖拽手感一致，不再以起点为圆心）
+                        roi.update({"a": (a0 + a1) / 2.0,      # 行中心
+                                    "b": (b0 + b1) / 2.0,      # 列中心
+                                    "ry": (a1 - a0) / 2.0,     # 行半径
+                                    "rx": (b1 - b0) / 2.0})    # 列半径
+                    else:
+                        roi.update({"a0": a0, "b0": b0, "a1": a1, "b1": b1})
+                    # 画完立刻提取 P0…Pn 均值，供 TIC 分析
+                    roi["series_values"] = self.ctrl.roi_series_means(
+                        self.view_id, roi, ref_index=roi["slice"])
+                    self.ctrl.add_roi(roi)
+                    self._roi_selected = roi
+                self.update()
+            return
+
+        # 测量：probe 子模式不处理松开；line 松开左键固定直线；角度在 press 时已逐点完成
         if self.ctrl.mode == InteractionMode.MEASURE:
+            if self.ctrl.measure_sub_mode == "probe":
+                return
             px = self.view_to_pixel(e.position())
             if px is not None:
                 self._finalize_line(px)
@@ -1758,12 +2363,23 @@ class SliceView(QWidget):
         elif e.key() == Qt.Key_Escape:
             self._cancel_polygon()      # 取消当前手绘轮廓 / 自动勾勒预览
             self._cancel_measurement()  # 取消进行中的测量橡皮筋
+        elif e.key() in (Qt.Key_Delete, Qt.Key_Backspace):
+            # ROI 模式：删除当前选中的 ROI（入统一撤销栈，Ctrl+Z 可恢复）
+            if (self.ctrl.mode == InteractionMode.ROI
+                    and self._roi_selected is not None):
+                self.ctrl.remove_roi(self._roi_selected)
+                self._roi_selected = None
+                e.accept()
+                return
+            super().keyPressEvent(e)
         else:
             super().keyPressEvent(e)
 
     def leaveEvent(self, e):
-        # 鼠标离开视图：清掉自动勾勒预览、画刷指示圈与测量橡皮筋，避免残影
+        # 鼠标离开视图：清掉自动勾勒预览、画刷指示圈、测量橡皮筋与悬浮探针，避免残影
+        # 注意：左键钉住的探针标记保留，直到右键清除或切换工具
         self._clear_trace_preview()
+        self._clear_probe_hover()
         QToolTip.hideText()
         if self._cursor_view_pos is not None:
             dirty = self._ring_dirty_rect(self._cursor_view_pos)
@@ -1772,4 +2388,14 @@ class SliceView(QWidget):
         if self._measure_pending is not None:
             self._measure_pending["cursor"] = None
             self.update()
+        if self._roi_drag is not None:
+            dirty = self._roi_preview_dirty()
+            self._roi_drag = None
+            self._roi_preview_rect = None
+            if not dirty.isNull():
+                self.update(dirty)
+        if self._erase_measure_hover is not None:
+            self._erase_measure_hover = None
+            self.current_hovered_measurement_id = None
+            self.update()   # 离开视图整刷，彻底清除悬停高亮
         super().leaveEvent(e)

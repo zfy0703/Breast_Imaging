@@ -73,6 +73,43 @@ class VolumeLoadThread(QThread):
             self.failed.emit("%s: %s" % (type(e).__name__, e))
 
 
+class MultiPhaseLoadThread(QThread):
+    """多期序列（如乳腺 P0…P5）后台加载：逐个读取 NIfTI，保持传入顺序。
+
+    与 VolumeLoadThread 的区别：一次读多个文件并在同一线程内完成，读完后
+    作为 volumes 列表交给主线程（2D/3D 默认显示 P0，全量缓存供 TIC 提取）。
+    """
+
+    loaded = Signal(object)      # dict: volumes / read_s / window_s
+    failed = Signal(str)         # 错误信息
+    progress = Signal(int, int)  # 已完成数 / 总数
+
+    def __init__(self, paths, parent=None):
+        super().__init__(parent)
+        self.paths = list(paths)
+
+    def run(self):
+        try:
+            t0 = time.perf_counter()
+            volumes = []
+            total = len(self.paths)
+            for i, path in enumerate(self.paths, 1):
+                v = io.read_volume(path)
+                if getattr(v, "_precomputed_window", None) is None:
+                    v._precomputed_window = v.default_window()
+                volumes.append(v)
+                self.progress.emit(i, total)
+            if not volumes:
+                raise RuntimeError("没有读到任何影像序列")
+            self.loaded.emit({
+                "volumes": volumes,
+                "read_s": time.perf_counter() - t0,
+                "window_s": 0.0,
+            })
+        except Exception as e:      # 线程内异常必须自己捕获，否则会静默退出
+            self.failed.emit("%s: %s" % (type(e).__name__, e))
+
+
 class MaskLoadThread(QThread):
     """后台读取病例的历史勾画（nii.gz）与测量（json）。
 

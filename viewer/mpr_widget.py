@@ -3,6 +3,7 @@
 
 import math
 import os
+import re
 import gc
 import time
 from collections import OrderedDict
@@ -24,9 +25,10 @@ from PySide6.QtWidgets import (
 
 from . import io
 from .controller import InteractionMode, ViewerController
-from .loader import MaskLoadThread, VolumeLoadThread
+from .loader import MaskLoadThread, MultiPhaseLoadThread, VolumeLoadThread
 from .patient_sidebar import PatientSidebar
 from .slice_view import SliceView
+from .tic_window import TicWindow
 
 try:
     from .volume_render import VolumeRenderWidget
@@ -370,6 +372,16 @@ def _glyph_pixmap(name: str, size: int, color: str) -> QPixmap:
         ]))
         p.drawLine(QPointF(11.8, 8.2), QPointF(7.6, 12.4))
         p.drawLine(QPointF(6.6, 20.6), QPointF(20.6, 20.6))
+    elif name == "scissors":                   # 清除测量：剪刀
+        # 两片刀刃向上汇聚到中心枢轴
+        p.drawLine(QPointF(5.0, 4.0), QPointF(12.0, 12.0))
+        p.drawLine(QPointF(19.0, 4.0), QPointF(12.0, 12.0))
+        # 剪刀尖外侧小横
+        p.drawLine(QPointF(5.0, 4.0), QPointF(8.5, 5.5))
+        p.drawLine(QPointF(19.0, 4.0), QPointF(15.5, 5.5))
+        # 下方两个指环
+        p.drawEllipse(QPointF(7.5, 17.5), 3.0, 3.0)
+        p.drawEllipse(QPointF(16.5, 17.5), 3.0, 3.0)
     elif name == "gear":                       # 工具箱：齿轮
         pts = []
         for i in range(8):
@@ -413,10 +425,54 @@ def _glyph_pixmap(name: str, size: int, color: str) -> QPixmap:
             p.drawLine(QPointF(x, 7.0), QPointF(x, 10.5))
         for x in (7.75, 10.25, 12.75, 15.25):        # 短刻度
             p.drawLine(QPointF(x, 7.0), QPointF(x, 9.0))
+    elif name == "probe":                    # 像素探针：吸管 + 十字
+        # 十字准星（中心虚线 + 四个方向短箭头）
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.3)
+        pen.setCosmetic(True)
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawLine(QPointF(12.0, 2.0), QPointF(12.0, 22.0))
+        p.drawLine(QPointF(2.0, 12.0), QPointF(22.0, 12.0))
+        # 中心圆点：探针取值点
+        p.setBrush(QColor(color))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QPointF(12.0, 12.0), 1.8, 1.8)
+        # 吸管小三角形（右下角指向中心）
+        p.setBrush(Qt.NoBrush)
+        pen.setWidthF(1.5)
+        p.setPen(pen)
+        p.drawPolygon(QPolygonF([QPointF(18.5, 18.5),
+                                 QPointF(21.5, 20.5),
+                                 QPointF(19.5, 22.5)]))
     elif name == "angle":                    # 角度测量：两边 + 弧
         p.drawLine(QPointF(4.0, 20.0), QPointF(20.0, 20.0))
         p.drawLine(QPointF(4.0, 20.0), QPointF(15.0, 5.0))
         p.drawArc(QRectF(4.0, 12.0, 12.0, 12.0), 0, 53 * 16)
+    elif name == "roi":                        # 乳腺 ROI：虚线矩形 + 中心点
+        dash = QPen(col)
+        dash.setWidthF(1.6)
+        dash.setCosmetic(True)
+        dash.setStyle(Qt.DashLine)
+        p.setPen(dash)
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(QRectF(3.4, 6.2, 17.2, 11.6))
+        p.setBrush(col)
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QPointF(12.0, 12.0), 1.8, 1.8)
+        p.setBrush(Qt.NoBrush)
+    elif name == "tic":                        # TIC 曲线：折线 + 数据点
+        pts = [(3.2, 17.6), (7.6, 12.0), (12.0, 14.6), (16.4, 7.4), (20.8, 4.8)]
+        p.drawPolyline(poly(pts))
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        for x, y in pts:
+            p.drawEllipse(QPointF(x, y), 1.7, 1.7)
+        p.setBrush(Qt.NoBrush)
+    elif name == "stack":                    # 多期序列：三层叠放的切片
+        for dy in (0.0, 4.0, 8.0):
+            p.drawPolygon(poly([(4.0, 7.0 + dy), (12.0, 3.0 + dy),
+                                (20.0, 7.0 + dy), (12.0, 11.0 + dy)]))
     elif name == "dropdown":                 # 下拉箭头（小 V 形）
         p.drawPolyline(poly([(6.5, 9.0), (12.0, 14.5), (17.5, 9.0)]))
     p.end()
@@ -579,6 +635,8 @@ class MPRWidget(QWidget):
         super().__init__(parent)
         self.ctrl = ViewerController(self)
         self._load_thread = None          # 当前病例异步加载线程
+        self.multi_phase_data = []        # 多期序列数组列表 [P0, P1, …]，供 TIC 提取
+        self._multi_phase_loading = False  # 本次加载是否为多期序列
         self._current_patient_id = None   # 当前已加载的病例 ID（防重复加载）
         self._pending_patient_id = None   # 正在加载的病例 ID
         # 最近 2 个病例的 Volume 内存缓存：切回时跳过磁盘读取，实现秒切
@@ -720,8 +778,11 @@ class MPRWidget(QWidget):
         self.btn_dicom = text_button("layers", "DICOM", "打开 DICOM 序列目录",
                                      self.open_dicom)
         self.btn_gt = text_button("tag", "GT", "载入 GT 标签", self.load_gt)
-        bar.addWidget(tool_group(self.btn_nifti, self.btn_dicom, self.btn_gt,
-                                 spacing=2))
+        self.btn_multi = text_button(
+            "stack", "多期", "加载多期序列：按住 Ctrl 多选 NIfTI（如 P0…P5），\n"
+                            "默认显示 P0，TIC 分析使用全部期相", self.open_multi_phase)
+        bar.addWidget(tool_group(self.btn_nifti, self.btn_dicom, self.btn_multi,
+                                 self.btn_gt, spacing=2))
         bar.addWidget(separator())
 
         # 病灶状态 / 体积与工具箱：统一靠左，紧跟数据加载区
@@ -945,28 +1006,57 @@ class MPRWidget(QWidget):
         self._kmeans_bar.setVisible(False)
         mode_lay.addWidget(self._kmeans_bar)
 
-        # 橡皮
-        b = icon_button("eraser", "橡皮 [E]：按笔刷半径擦除", checkable=True)
-        b.clicked.connect(lambda: self._set_mode(InteractionMode.ERASE))
-        self._mode_group.addButton(b)
-        self._mode_btns[InteractionMode.ERASE] = b
-        mode_lay.addWidget(b)
-        # 测量：主按钮（互斥，进入测量模式）+ 下拉箭头（选 Line / Angle）
-        self.btn_measure = icon_button(
-            "ruler", "直线测距 [M]：按住左键拖拽，松开固定，按 PixelSpacing 显示物理距离\n"
-                     "点击右侧箭头切换：直线测距 / 角度测量",
+        # 橡皮：复合工具 —— 主按钮执行当前子模式（默认清除画笔），右侧小三角下拉切换
+        # 与画笔 / 测量保持一致：主按钮 + 独立小箭头按钮，整体包在 ToolGroup 里
+        self.btn_erase = icon_button(
+            "eraser",
+            "清除画笔 [E]：按笔刷半径擦除 Mask\n点击右侧箭头切换：清除画笔 / 清除测量",
             checkable=True)
-        self.btn_measure.clicked.connect(
-            lambda: self._set_mode(InteractionMode.MEASURE))
+        self.btn_erase.clicked.connect(self._on_erase_clicked)
+        self._mode_group.addButton(self.btn_erase)
+        self._mode_btns[InteractionMode.ERASE] = self.btn_erase
+
+        self._erase_menu = QMenu(self)
+        self._act_erase_mask = self._erase_menu.addAction("清除画笔  Erase Mask")
+        self._act_erase_measure = self._erase_menu.addAction("清除测量  Erase Measurement")
+        self._act_erase_mask.setCheckable(True)
+        self._act_erase_measure.setCheckable(True)
+        self._act_erase_mask.setChecked(True)
+        self._act_erase_mask.triggered.connect(lambda: self._set_erase_sub_mode("mask"))
+        self._act_erase_measure.triggered.connect(lambda: self._set_erase_sub_mode("measure"))
+
+        btn_erase_arrow = icon_button("dropdown", "选择清除方式", px=14)
+        btn_erase_arrow.setFixedWidth(20)
+        btn_erase_arrow.setMenu(self._erase_menu)
+        btn_erase_arrow.setPopupMode(QToolButton.InstantPopup)
+
+        erase_box = QWidget()
+        erase_box.setObjectName("ToolGroup")
+        elay = QHBoxLayout(erase_box)
+        elay.setContentsMargins(0, 0, 0, 0)
+        elay.setSpacing(0)
+        elay.addWidget(self.btn_erase)
+        elay.addWidget(btn_erase_arrow)
+        mode_lay.addWidget(erase_box)
+        # 测量：主按钮（互斥，进入测量模式）+ 下拉箭头（选 Probe / Line / Angle）
+        self.btn_measure = icon_button(
+            "probe", "像素探针 [M]：鼠标悬浮读取 HU 值与切片坐标\n"
+                     "点击右侧箭头切换：像素探针 / 直线测距 / 角度测量",
+            checkable=True)
+        self.btn_measure.clicked.connect(self._on_measure_clicked)
         self._mode_group.addButton(self.btn_measure)
         self._mode_btns[InteractionMode.MEASURE] = self.btn_measure
 
         self._measure_menu = QMenu(self)
+        self._act_measure_probe = self._measure_menu.addAction("像素探针  Probe")
         self._act_measure_line = self._measure_menu.addAction("直线测距  Line")
         self._act_measure_angle = self._measure_menu.addAction("角度测量  Angle")
+        self._act_measure_probe.setCheckable(True)
         self._act_measure_line.setCheckable(True)
         self._act_measure_angle.setCheckable(True)
-        self._act_measure_line.setChecked(True)
+        self._act_measure_probe.setChecked(True)
+        self._act_measure_probe.triggered.connect(
+            lambda: self._set_measure_sub_mode("probe"))
         self._act_measure_line.triggered.connect(
             lambda: self._set_measure_sub_mode("line"))
         self._act_measure_angle.triggered.connect(
@@ -986,6 +1076,38 @@ class MPRWidget(QWidget):
         mlay.addWidget(btn_measure_arrow)
         mode_lay.addWidget(measure_box)
 
+        # ROI：主按钮（互斥，进入 ROI 模式）+ 下拉箭头（矩形 / 圆形）
+        self.btn_roi = icon_button(
+            "roi", "ROI 选择（矩形）：按住左键拖拽画矩形 ROI，供 TIC 分析\n"
+                   "点击右侧箭头切换：矩形 ROI / 圆形 ROI",
+            checkable=True)
+        self.btn_roi.clicked.connect(self._on_roi_clicked)
+        self._mode_group.addButton(self.btn_roi)
+        self._mode_btns[InteractionMode.ROI] = self.btn_roi
+
+        self._roi_menu = QMenu(self)
+        self._act_roi_rect = self._roi_menu.addAction("矩形 ROI")
+        self._act_roi_circle = self._roi_menu.addAction("圆形 ROI")
+        self._act_roi_rect.setCheckable(True)
+        self._act_roi_circle.setCheckable(True)
+        self._act_roi_rect.setChecked(True)
+        self._act_roi_rect.triggered.connect(lambda: self._set_roi_shape("rect"))
+        self._act_roi_circle.triggered.connect(lambda: self._set_roi_shape("circle"))
+
+        btn_roi_arrow = icon_button("dropdown", "选择 ROI 形状", px=14)
+        btn_roi_arrow.setFixedWidth(20)
+        btn_roi_arrow.setMenu(self._roi_menu)
+        btn_roi_arrow.setPopupMode(QToolButton.InstantPopup)
+
+        roi_box = QWidget()
+        roi_box.setObjectName("ToolGroup")
+        rlay = QHBoxLayout(roi_box)
+        rlay.setContentsMargins(0, 0, 0, 0)
+        rlay.setSpacing(0)
+        rlay.addWidget(self.btn_roi)
+        rlay.addWidget(btn_roi_arrow)
+        mode_lay.addWidget(roi_box)
+
         self._mode_btns[InteractionMode.WINDOW].setChecked(True)
         bar.addWidget(mode_box)
         bar.addWidget(separator())
@@ -1001,6 +1123,11 @@ class MPRWidget(QWidget):
                     "切回该病例时自动载入", self.save_mask)
         bar.addWidget(tool_group(self.btn_undo, self.btn_redo,
                                  self.btn_reset_all, self.btn_save, spacing=4))
+        # TIC 分析：独立入口，点击后按已绘 ROI 出图并自动分型
+        self.btn_tic = icon_button(
+            "tic", "TIC 分析：按已绘制的 ROI 生成时间-信号强度曲线，并自动分型\n"
+                   "（I 流入型 / II 平台型 / III 流出型）", self._show_tic)
+        bar.addWidget(tool_group(self.btn_tic, spacing=4))
         bar.addWidget(separator())
         # 工具箱独自成组，紧邻分隔线
         bar.addWidget(self.btn_toolbox)
@@ -1053,9 +1180,10 @@ class MPRWidget(QWidget):
         btn_apply.clicked.connect(self._apply_3d_with_hint)
         btn_clear = QPushButton("清除")
         btn_clear.setToolTip(
-            "测量模式：清空所有测量线\n勾画模式：只清除画笔/橡皮修改，GT 病灶始终保留")
+            "测量模式：可选择清除全部测量或只清除选中的一条\n"
+            "勾画模式：只清除画笔/橡皮修改，GT 病灶始终保留")
         btn_clear.setFixedSize(48, 26)
-        btn_clear.clicked.connect(self._on_clear_clicked)
+        btn_clear.clicked.connect(lambda: self._on_clear_clicked(btn_clear))
 
         panel = QFrame()
         # 工具箱面板使用独立 objectName，命中 _TOOLBAR_QSS 里的 #ToolPanel 规则
@@ -1098,7 +1226,7 @@ class MPRWidget(QWidget):
                 ("Space", lambda: self._set_mode(InteractionMode.PAN)),
                 ("B", lambda: self._set_mode(InteractionMode.PAINT)),
                 ("E", lambda: self._set_mode(InteractionMode.ERASE)),
-                ("M", lambda: self._set_mode(InteractionMode.MEASURE)),
+                ("M", self._on_measure_clicked),
                 ("Ctrl+Z", self.ctrl.undo),
                 ("Ctrl+Y", self.ctrl.redo)):
             sc = QShortcut(QKeySequence(keys), self)
@@ -1225,6 +1353,7 @@ class MPRWidget(QWidget):
             return
         if self._load_thread is not None and self._load_thread.isRunning():
             return                      # 正在加载，忽略重复双击
+        self._multi_phase_loading = False
         # 切换病例前先确认未保存的勾画，避免误丢
         if not self._confirm_unsaved_before_switch():
             return
@@ -1280,6 +1409,16 @@ class MPRWidget(QWidget):
             self.ctrl.current_patient_id = self._pending_patient_id
             # 2D 数据准备（纯内存赋值 + 索引，毫秒级）——必须在撤遮罩前完成
             t0 = time.perf_counter()
+            # 多期序列：先命名 P0…Pn 并缓存完整数组列表（TIC 提取用），再交给视图显示 P0
+            if self._multi_phase_loading:
+                for i, v in enumerate(vols):
+                    name = v.name or ""
+                    if not name.startswith("P%d" % i):   # 文件名已含 P0/P1… 时不重复加前缀
+                        v.name = ("P%d %s" % (i, name)) if name else ("P%d" % i)
+                self.multi_phase_data = [v.data for v in vols]
+                print("[多期] 已缓存 %d 期序列：%s"
+                      % (len(vols), [v.name for v in vols]), flush=True)
+                self._multi_phase_loading = False
             self.ctrl.set_volumes(vols)
             t_2d = time.perf_counter() - t0
             self._sync_window_spins()
@@ -1364,6 +1503,7 @@ class MPRWidget(QWidget):
                              "该病例的影像无效或为空：\n%s" % message)
 
     def _on_load_finished(self):
+        self._multi_phase_loading = False   # 成功/失败都复位，避免污染下一次加载
         if self._load_thread is not None:
             self._load_thread.deleteLater()
             self._load_thread = None
@@ -1484,6 +1624,7 @@ class MPRWidget(QWidget):
         for view in (self.axial, self.sagittal, self.coronal):
             view.release_cache()
         self.ctrl.clear_volumes()
+        self.multi_phase_data = []        # 多期缓存随病例一起清空
         self._sync_meta_visibility()      # 清空后隐藏序列 / WL / WW 信息组
 
     def _show_loading(self, show: bool):
@@ -1608,26 +1749,114 @@ class MPRWidget(QWidget):
         for m, b in self._mode_btns.items():
             b.setChecked(m == mode)
         if mode in (InteractionMode.PAINT, InteractionMode.ERASE):
-            # 进入勾画模式即预热，消除第一笔的分配/缓存卡顿
-            for view in (self.axial, self.sagittal, self.coronal):
-                view.prewarm_paint()
+            # 清除测量子模式不写 Mask，无需预热 edit_mask（避免无谓分配）
+            if not (mode == InteractionMode.ERASE
+                    and self.ctrl.erase_sub_mode == "measure"):
+                # 进入勾画模式即预热，消除第一笔的分配/缓存卡顿
+                for view in (self.axial, self.sagittal, self.coronal):
+                    view.prewarm_paint()
+
+    def _on_measure_clicked(self):
+        """点测量工具主按钮：从其它模式进入时默认用像素探针。
+
+        已经在测量模式里（例如刚从下拉菜单选了直线/角度）时保持当前子模式，
+        避免误点一下就被重置回探针。
+        """
+        if self.ctrl.mode != InteractionMode.MEASURE:
+            self._set_measure_sub_mode("probe")
+        else:
+            self._set_mode(InteractionMode.MEASURE)
+
+    def _on_roi_clicked(self):
+        """点 ROI 主按钮：进入 ROI 绘制模式（沿用当前矩形/圆形子形状）。"""
+        self._set_mode(InteractionMode.ROI)
+
+    def _set_roi_shape(self, shape):
+        """切换 ROI 形状（rect / circle），同步菜单勾选、提示与模式。"""
+        if shape not in ("rect", "circle"):
+            return
+        self.ctrl.set_roi_shape(shape)
+        self._act_roi_rect.setChecked(shape == "rect")
+        self._act_roi_circle.setChecked(shape == "circle")
+        if shape == "rect":
+            self.btn_roi.setToolTip(
+                "ROI 选择（矩形）：按住左键拖拽画矩形 ROI，供 TIC 分析\n"
+                "点击右侧箭头切换：矩形 ROI / 圆形 ROI")
+        else:
+            self.btn_roi.setToolTip(
+                "ROI 选择（圆形）：按住左键拖拽画圆形 ROI，供 TIC 分析\n"
+                "点击右侧箭头切换：矩形 ROI / 圆形 ROI")
+        self._set_mode(InteractionMode.ROI)
+
+    def _show_tic(self):
+        """打开 TIC 分析窗口：用已绘 ROI 的各序列均值画多曲线并自动分型。"""
+        rois = [r for r in self.ctrl.rois()
+                if any(v is not None for v in (r.get("series_values") or []))]
+        if not rois:
+            QMessageBox.information(
+                self, "TIC 分析",
+                "还没有可用的 ROI。\n请先用工具栏【ROI 选择】在影像上拖拽画框。")
+            return
+        # 打开前按当前已加载序列重新提取一次，确保曲线数据最新
+        for r in rois:
+            r["series_values"] = self.ctrl.roi_series_means(
+                r.get("view", ViewerController.AXIAL), r,
+                ref_index=r.get("slice"))
+        TicWindow(rois, self).exec()
 
     def _set_measure_sub_mode(self, sub):
-        """选择测量子模式（line / angle），同步图标与菜单勾选，并进入测量模式。"""
-        if sub not in ("line", "angle"):
+        """选择测量子模式（probe / line / angle），同步图标与菜单勾选，并进入测量模式。
+
+        三种子模式互斥：probe 悬浮读 HU/XYZ，line 按住左键拖拽测距，angle 三点测角。
+        """
+        if sub not in ("probe", "line", "angle"):
             return
         self.ctrl.set_measure_sub_mode(sub)
+        self._act_measure_probe.setChecked(sub == "probe")
         self._act_measure_line.setChecked(sub == "line")
         self._act_measure_angle.setChecked(sub == "angle")
-        self.btn_measure.setIcon(_flat_icon("ruler" if sub == "line" else "angle", 24))
-        if sub == "line":
-            tip = ("直线测距 [M]：按住左键拖拽，松开固定，按 PixelSpacing 显示物理距离\n"
-                   "点击右侧箭头切换：直线测距 / 角度测量")
-        else:
-            tip = ("角度测量：依次点击三个点（第二点为顶点），显示夹角\n"
-                   "点击右侧箭头切换：直线测距 / 角度测量")
-        self.btn_measure.setToolTip(tip)
+        icon_map = {"probe": "probe", "line": "ruler", "angle": "angle"}
+        self.btn_measure.setIcon(_flat_icon(icon_map[sub], 24))
+        tip_map = {
+            "probe": ("像素探针 [M]：鼠标悬浮读取 HU 值与切片坐标\n"
+                      "点击右侧箭头切换：像素探针 / 直线测距 / 角度测量"),
+            "line": ("直线测距 [M]：按住左键拖拽，松开固定，按 PixelSpacing 显示物理距离\n"
+                     "点击右侧箭头切换：像素探针 / 直线测距 / 角度测量"),
+            "angle": ("角度测量：依次点击三个点（第二点为顶点），显示夹角\n"
+                      "点击右侧箭头切换：像素探针 / 直线测距 / 角度测量"),
+        }
+        self.btn_measure.setToolTip(tip_map[sub])
         self._set_mode(InteractionMode.MEASURE)
+        # 切出探针时立刻清掉三个视图里的青色数值，避免残影
+        if sub != "probe":
+            for view in (self.axial, self.sagittal, self.coronal):
+                view._clear_probe()
+
+    def _on_erase_clicked(self):
+        """点橡皮主按钮：进入橡皮模式，沿用当前子模式（默认清除画笔）。"""
+        self._set_mode(InteractionMode.ERASE)
+
+    def _set_erase_sub_mode(self, sub):
+        """选择橡皮子模式（mask / measure），同步图标、菜单勾选与光标，并进入橡皮模式。
+
+        - mask：按笔刷半径擦除 Edit_Mask（原橡皮行为）；
+        - measure：悬停高亮测量线，左键点击即删除（入统一撤销栈，绝不碰 Mask）。
+        """
+        if sub not in ("mask", "measure"):
+            return
+        self.ctrl.set_erase_sub_mode(sub)
+        self._act_erase_mask.setChecked(sub == "mask")
+        self._act_erase_measure.setChecked(sub == "measure")
+        icon_map = {"mask": "eraser", "measure": "scissors"}
+        self.btn_erase.setIcon(_flat_icon(icon_map[sub], 24))
+        tip_map = {
+            "mask": ("清除画笔 [E]：按笔刷半径擦除 Mask\n"
+                     "点击右侧箭头切换：清除画笔 / 清除测量"),
+            "measure": ("清除测量：鼠标移到测量线附近高亮，左键点击即删除（Ctrl+Z 可恢复）\n"
+                        "该模式不会擦除任何画笔 Mask；点击右侧箭头切换：清除画笔 / 清除测量"),
+        }
+        self.btn_erase.setToolTip(tip_map[sub])
+        self._set_mode(InteractionMode.ERASE)
 
     def _set_brush_sub_mode(self, shape):
         """选择勾画子模式（circle/draw/grow/kmeans），同步菜单与参数行。"""
@@ -1777,12 +2006,10 @@ class MPRWidget(QWidget):
         self.seg_status.setText(text)
         QTimer.singleShot(5000, lambda: self.seg_status.setText(""))
 
-    def _on_clear_clicked(self):
-        """清除按钮分支：测量模式清空所有测量线（整体一个可撤销动作）；否则走 Mask 清除确认。"""
+    def _on_clear_clicked(self, btn=None):
+        """清除按钮：测量模式清空全部测量；其它模式清除 Mask 勾画。"""
         if self.ctrl.mode == InteractionMode.MEASURE:
-            # 单次调用：所有视图的已完成测量合并为一个 clear 动作入栈
             self.ctrl.clear_all_measurements()
-            # 再取消各视图进行中的橡皮筋预览（completed 列表已在 controller 清空）
             for view in (self.axial, self.sagittal, self.coronal):
                 view._cancel_measurement()
             return
@@ -1835,6 +2062,49 @@ class MPRWidget(QWidget):
         if not folder:
             return
         self._start_async_load(folder, "DICOM")
+
+    def open_multi_phase(self):
+        """多期序列加载：Ctrl 多选 NIfTI（如 P0…P5），按文件名自然排序。"""
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "选择多期序列（按住 Ctrl 多选 P0…Pn）", "",
+            "影像文件 (*.nii *.nii.gz *.nrrd *.mha);;所有文件 (*)")
+        if not paths:
+            return
+        paths = sorted(paths, key=self._natural_key)
+        self._start_multi_phase_load(paths)
+
+    @staticmethod
+    def _natural_key(path: str):
+        """按文件名中的数字自然排序，避免 P10 排在 P1 前面。"""
+        base = os.path.basename(path).lower()
+        return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", base)]
+
+    def _start_multi_phase_load(self, paths):
+        """后台读取多期序列，读完走统一的 _on_load_done 流程（2D/3D 显示 P0）。"""
+        if not paths:
+            return
+        if self._load_thread is not None and self._load_thread.isRunning():
+            return
+        if not self._confirm_unsaved_before_switch():
+            return
+        self._pending_patient_id = None
+        self._pending_load_key = None      # 多期不参与病例 LRU 缓存
+        self._t_load_start = time.perf_counter()
+        self._multi_phase_loading = True
+        self._show_loading(True)
+        for mask in self._loading_masks.values():
+            mask.set_text("正在读取多期序列…")
+            mask.repaint()
+        self._release_previous_case()
+        t = MultiPhaseLoadThread(paths, parent=self)
+        t.progress.connect(
+            lambda i, n: self._flash_status("多期序列加载中 %d/%d" % (i, n)))
+        t.loaded.connect(self._on_load_done)
+        t.failed.connect(self._on_load_failed)
+        t.finished.connect(self._on_load_finished)
+        self._load_thread = t
+        t.start()
+        QTimer.singleShot(0, gc.collect)
 
     def load_gt(self):
         if self.ctrl.volume is None:

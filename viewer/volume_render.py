@@ -113,7 +113,7 @@ class VolumeRenderWidget(QWidget):
         self.ctrl = ctrl
         self._built = False
         self._downsample_factors = (1, 1, 1)   # 各轴 (fx, fy, fz)
-        self._plotter = None
+        self.plotter = None      # 3D 渲染器懒初始化；未就绪时为 None
         self._main_actors = []     # 皮肤 / 病灶 / 体绘制 actor
         self._mask_actors = []     # 勾画 mask 叠加 actor
         self._volume_actor = None  # 体绘制 actor（更新传递函数用）

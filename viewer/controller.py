@@ -52,6 +52,7 @@ class InteractionMode(Enum):
     PAINT = auto()
     ERASE = auto()
     MEASURE = auto()          # 测量：子模式见 measure_sub_mode（line / angle）
+    ROI = auto()              # 乳腺 ROI：拖拽画矩形/圆形，供 TIC 分析
 
 
 class ViewerController(QObject):
@@ -71,6 +72,7 @@ class ViewerController(QObject):
     mask_reverted = Signal()              # 撤销/重做后 2D 需整体刷新（Mask 类）
     measurements_changed = Signal()       # 测量增删/清空后 2D 重绘（不触发未保存标记）
     measurements_edited = Signal()        # 测量被用户改动（标记未保存，保存后才落盘）
+    rois_changed = Signal()               # ROI 增删/撤销后 2D 重绘
     grow3d_busy = Signal(bool)            # 3D 跨层生长后台计算中（Loading 提示）
 
     AXIAL, SAGITTAL, CORONAL = 0, 1, 2
@@ -93,7 +95,8 @@ class ViewerController(QObject):
         self.grow_3d_max_mm = 12.0
         self._grow3d_thread = None
         self._grow3d_target = None
-        self.measure_sub_mode = "line"   # 测量子模式：line（直线测距）/ angle（角度）
+        self.measure_sub_mode = "probe"  # 测量子模式：probe（像素探针，默认）/ line / angle
+        self.erase_sub_mode = "mask"     # 橡皮子模式：mask（清除画笔，默认）/ measure（清除测量）
         self.show_mask = True
         self.show_mask_2d = True
         # 勾画是否有未保存修改：画笔/橡皮/撤销/重做/清除/载入 GT 时置 True，
@@ -143,6 +146,7 @@ class ViewerController(QObject):
         self.volumes = list(volumes)
         self.current_volume_index = 0 if volumes else -1
         self._masks = [None] * len(volumes)
+        self._rois = []                  # ROI 属于病例，换数据即清空
         self.volumes_changed.emit()
         self._after_volume_switch(emit_signal=True)
 
@@ -169,6 +173,7 @@ class ViewerController(QObject):
         self.volumes = []
         self.current_volume_index = -1
         self._masks = []
+        self._rois = []
         self._undo.clear()
         self._redo.clear()
         self._idx = [0, 0, 0]
@@ -181,6 +186,9 @@ class ViewerController(QObject):
         self._measurements = {
             self.AXIAL: [], self.SAGITTAL: [], self.CORONAL: [],
         }
+        # 乳腺 TIC：2D ROI 列表（矩形/圆形），每个元素记 view/slice/shape/坐标/各序列均值
+        self._rois: list[dict] = []
+        self.roi_shape = "rect"          # 当前 ROI 形状：rect / circle
 
     def _clear_history(self):
         """切换序列或重新载入 GT 时清空历史，避免跨序列撤销污染。"""
@@ -345,9 +353,29 @@ class ViewerController(QObject):
         self.mode_changed.emit()
 
     def set_measure_sub_mode(self, sub: str):
-        """测量子模式：line（直线测距）/ angle（角度测量）。"""
-        if sub in ("line", "angle"):
-            self.measure_sub_mode = sub
+        """测量子模式：line（直线测距）/ angle（角度测量）/ probe（像素探针）。
+
+        probe 模式下：鼠标悬浮显示 HU 与坐标，不画任何测量线。
+        切换子模式时广播 mode_changed，让各视图立即清掉残留的实时探针并刷新光标。
+        """
+        if sub not in ("line", "angle", "probe"):
+            return
+        if self.measure_sub_mode == sub:
+            return
+        self.measure_sub_mode = sub
+        self.mode_changed.emit()
+
+    def set_erase_sub_mode(self, sub: str):
+        """橡皮子模式：mask（清除画笔，擦除 Edit_Mask）/ measure（清除测量，点删测量线）。
+
+        切换子模式时广播 mode_changed，让各视图刷新光标与状态机（如 ForbiddenCursor）。
+        """
+        if sub not in ("mask", "measure"):
+            return
+        if self.erase_sub_mode == sub:
+            return
+        self.erase_sub_mode = sub
+        self.mode_changed.emit()
 
     # ---------- 勾画 ----------
     def set_brush_shape(self, shape: str):
@@ -940,6 +968,175 @@ class ViewerController(QObject):
         self.measurements_edited.emit()    # 标记未保存：必须点“保存”才落盘
         self.history_changed.emit()
 
+    def remove_measurement(self, view_id: int, item: dict):
+        """删除单条测量/探针（可撤销）：供橡皮“清除测量”子模式使用。"""
+        items = self._measurements.get(view_id)
+        if items is None:
+            return
+        try:
+            items.remove(item)
+        except ValueError:
+            return
+        self._undo.append({
+            "action_type": "unmeasure",
+            "view": view_id,
+            "item": item,
+        })
+        self._redo.clear()
+        self.measurements_changed.emit()
+        self.measurements_edited.emit()
+        self.history_changed.emit()
+
+    # ---------- 乳腺 ROI（TIC） ----------
+
+    def rois(self) -> list:
+        """当前病例已绘制的 ROI 列表（副本）。"""
+        return list(self._rois)
+
+    def set_roi_shape(self, shape: str):
+        """切换 ROI 形状：rect（矩形）/ circle（圆形）。"""
+        if shape in ("rect", "circle"):
+            self.roi_shape = shape
+
+    def add_roi(self, roi: dict):
+        """新增 ROI（入统一撤销栈，Ctrl+Z 可撤回）。"""
+        self._rois.append(roi)
+        self._undo.append({"action_type": "roi", "item": roi})
+        self._redo.clear()
+        self.rois_changed.emit()
+        self.history_changed.emit()
+
+    def remove_roi(self, roi: dict):
+        """删除 ROI（入统一撤销栈，Ctrl+Z 可恢复）。"""
+        try:
+            self._rois.remove(roi)
+        except ValueError:
+            return
+        self._undo.append({"action_type": "unroi", "item": roi})
+        self._redo.clear()
+        self.rois_changed.emit()
+        self.history_changed.emit()
+
+    def clear_rois(self):
+        """非撤销场景清空 ROI（切换病例时调用）。"""
+        if self._rois:
+            self._rois = []
+            self.rois_changed.emit()
+
+    # ---------- 乳腺 TIC：ROI 均值提取 ----------
+
+    def _view_plane(self, volume, view_id: int, idx: int):
+        """取与 2D 视图完全一致的平面（矢状/冠状含上下翻转）。
+
+        AXIAL -> (y, x)；SAGITTAL -> (z, y)；CORONAL -> (z, x)。
+        idx 为本视图对应的层索引，越界时夹紧。
+        """
+        d = volume.data
+        if view_id == self.AXIAL:
+            k = min(max(int(idx), 0), d.shape[0] - 1)
+            return d[k]
+        if view_id == self.SAGITTAL:
+            j = min(max(int(idx), 0), d.shape[2] - 1)
+            return d[:, :, j][::-1]
+        i = min(max(int(idx), 0), d.shape[1] - 1)
+        return d[:, i, :][::-1]
+
+    @staticmethod
+    def _scale_index(val, n_ref: int, n_dst: int) -> int:
+        """把参考序列的层索引按长度比例映射到目标序列（尺寸可比时四舍五入）。"""
+        if n_ref <= 1 or n_dst <= 1:
+            return 0
+        return int(round(val * (n_dst - 1) / (n_ref - 1)))
+
+    @staticmethod
+    def _circle_mean(plane, a: int, b: int, ry: float,
+                     rx: Optional[float] = None) -> Optional[float]:
+        """圆形/椭圆 ROI 的平面均值（rx=None 时按正圆；半径<=0 视为无效）。"""
+        h, w = plane.shape
+        rx = ry if rx is None else rx
+        if ry <= 0 or rx <= 0:
+            return None
+        a0, a1 = max(0, int(a - ry)), min(h - 1, int(a + ry))
+        b0, b1 = max(0, int(b - rx)), min(w - 1, int(b + rx))
+        if a1 < a0 or b1 < b0:
+            return None
+        yy, xx = np.ogrid[a0:a1 + 1, b0:b1 + 1]
+        mask = ((yy - a) / ry) ** 2 + ((xx - b) / rx) ** 2 <= 1.0
+        if not mask.any():
+            return None
+        return float(np.mean(plane[a0:a1 + 1, b0:b1 + 1][mask]))
+
+    def roi_series_means(self, view_id: int, roi: dict,
+                         ref_index: Optional[int] = None) -> list:
+        """乳腺 TIC 底层函数：按 2D ROI 提取所有序列（P0…Pn）的平均 HU。
+
+        roi 两种形式（坐标为当前视图的平面像素，与 view_to_pixel 一致）：
+          {"shape": "rect", "a0": 行1, "b0": 列1, "a1": 行2, "b1": 列2}
+          {"shape": "circle", "a": 行, "b": 列, "r": 半径像素}
+
+        ref_index 为 ROI 所在层索引；缺省取当前视图索引。TIC 分析传入
+        ROI 创建时记录的层号，避免用户后续翻层导致取样位置漂移。
+        以当前序列为坐标参考；序列尺寸不同时按相对比例映射层索引与 ROI 坐标。
+        返回 [v0, v1, ...]（按 self.volumes 顺序），无效 ROI 的序列返回 None。
+        同时把结果打印到终端，便于确认。
+        """
+        volumes = list(self.volumes)
+        ref = self.volume
+        if not volumes or ref is None:
+            print("[TIC] 未加载序列，无法提取 ROI 均值", flush=True)
+            return []
+
+        ref_idx = self.index(view_id) if ref_index is None else int(ref_index)
+        h_ref, w_ref = self._view_plane(ref, view_id, ref_idx).shape
+        roi = roi or {}
+        shape = roi.get("shape", "rect")
+
+        values = []
+        for vol in volumes:
+            # 1) 层索引：把参考序列当前层按比例映射到目标序列
+            d = vol.data
+            if view_id == self.AXIAL:
+                n_ref, n_dst = ref.shape_zyx[0], d.shape[0]
+            elif view_id == self.SAGITTAL:
+                n_ref, n_dst = ref.shape_zyx[2], d.shape[2]
+            else:
+                n_ref, n_dst = ref.shape_zyx[1], d.shape[1]
+            idx = self._scale_index(ref_idx, n_ref, n_dst)
+            plane = self._view_plane(vol, view_id, idx)
+            h, w = plane.shape
+            # 2) ROI 坐标按平面尺寸比例映射
+            sy = (h - 1) / (h_ref - 1) if h_ref > 1 and h > 1 else 1.0
+            sx = (w - 1) / (w_ref - 1) if w_ref > 1 and w > 1 else 1.0
+
+            if shape == "circle":
+                a = int(round(float(roi.get("a", 0)) * sy))
+                b = int(round(float(roi.get("b", 0)) * sx))
+                # 椭圆半径：行方向 ry、列方向 rx（旧数据只有 r 时按正圆兼容）
+                ry = float(roi.get("ry", roi.get("r", 0))) * sy
+                rx = float(roi.get("rx", roi.get("r", 0))) * sx
+                val = self._circle_mean(plane, a, b, ry, rx)
+            else:
+                a0 = int(round(min(roi.get("a0", 0), roi.get("a1", 0)) * sy))
+                a1 = int(round(max(roi.get("a0", 0), roi.get("a1", 0)) * sy))
+                b0 = int(round(min(roi.get("b0", 0), roi.get("b1", 0)) * sx))
+                b1 = int(round(max(roi.get("b0", 0), roi.get("b1", 0)) * sx))
+                a0, a1 = max(0, a0), min(h - 1, a1)
+                b0, b1 = max(0, b0), min(w - 1, b1)
+                if a1 < a0 or b1 < b0:
+                    val = None
+                else:
+                    val = float(np.mean(plane[a0:a1 + 1, b0:b1 + 1]))
+            values.append(val)
+
+        # 3) 终端打印，供确认
+        print(f"[TIC] 视图={view_id} ROI={roi}", flush=True)
+        for i, (vol, val) in enumerate(zip(volumes, values)):
+            name = vol.name or vol.path or f"series{i}"
+            text = "None" if val is None else f"{val:.2f} HU"
+            print(f"  P{i} {name}: {text}", flush=True)
+        print(f"[TIC] 均值列表 = {values}", flush=True)
+        return values
+
     def clear_all_measurements(self):
         """工具栏“清除”（测量模式）：把所有视图测量整体作为一个可撤销动作。"""
         saved = {view: list(self._measurements.get(view, []))
@@ -973,13 +1170,19 @@ class ViewerController(QObject):
             items = []
             for m in self._measurements.get(view, []):
                 try:
-                    items.append({
+                    entry = {
                         "type": str(m.get("type", "line")),
                         "slice": int(m.get("slice", 0)),
                         "pts": [[float(x), float(y)]
                                 for x, y in m.get("pts", [])],
                         "value": float(m.get("value", 0.0)),
-                    })
+                    }
+                    # 探针记录额外保存物理坐标（mm）与体素索引
+                    if m.get("coords") is not None:
+                        entry["coords"] = [int(c) for c in m["coords"]]
+                    if m.get("mm") is not None:
+                        entry["mm"] = [float(v) for v in m["mm"]]
+                    items.append(entry)
                 except (TypeError, ValueError):
                     continue
             out[str(view)] = items
@@ -991,13 +1194,18 @@ class ViewerController(QObject):
             items = []
             for m in (data or {}).get(str(view), []):
                 try:
-                    items.append({
+                    entry = {
                         "type": str(m.get("type", "line")),
                         "slice": int(m.get("slice", 0)),
                         "pts": [(float(p[0]), float(p[1]))
                                 for p in m.get("pts", [])],
                         "value": float(m.get("value", 0.0)),
-                    })
+                    }
+                    if m.get("coords") is not None:
+                        entry["coords"] = tuple(int(c) for c in m["coords"])
+                    if m.get("mm") is not None:
+                        entry["mm"] = tuple(float(v) for v in m["mm"])
+                    items.append(entry)
                 except (TypeError, ValueError, IndexError):
                     continue
             self._measurements[view] = items
@@ -1093,6 +1301,22 @@ class ViewerController(QObject):
                     pass
             self.measurements_changed.emit()
             self.measurements_edited.emit()
+        elif t == "unmeasure":
+            # 撤销“删除单条”：把记录放回原视图
+            self._measurements.setdefault(action["view"], []).append(action["item"])
+            self.measurements_changed.emit()
+            self.measurements_edited.emit()
+        elif t == "roi":
+            # 撤销“新增 ROI”：从列表移除
+            try:
+                self._rois.remove(action["item"])
+            except ValueError:
+                pass
+            self.rois_changed.emit()
+        elif t == "unroi":
+            # 撤销“删除 ROI”：放回列表
+            self._rois.append(action["item"])
+            self.rois_changed.emit()
         elif t == "clear":
             if action["kind"] == "mask":
                 v = self.volume
@@ -1129,6 +1353,27 @@ class ViewerController(QObject):
             self._measurements.setdefault(action["view"], []).append(action["item"])
             self.measurements_changed.emit()
             self.measurements_edited.emit()
+        elif t == "unmeasure":
+            # 重做“删除单条”：再次移除该记录
+            items = self._measurements.get(action["view"])
+            if items is not None:
+                try:
+                    items.remove(action["item"])
+                except ValueError:
+                    pass
+            self.measurements_changed.emit()
+            self.measurements_edited.emit()
+        elif t == "roi":
+            # 重做“新增 ROI”：重新加入
+            self._rois.append(action["item"])
+            self.rois_changed.emit()
+        elif t == "unroi":
+            # 重做“删除 ROI”：再次移除
+            try:
+                self._rois.remove(action["item"])
+            except ValueError:
+                pass
+            self.rois_changed.emit()
         elif t == "clear":
             if action["kind"] == "mask":
                 v = self.volume
